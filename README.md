@@ -35,6 +35,19 @@ A FastAPI-based companion server for [Open-WebUI](https://github.com/open-webui/
 - **GiteaGetPipelineOutput**: Get pipeline output and logs
 - **GiteaGetToken**: Get the configured Gitea API token
 - **GiteaHealth**: Check Gitea connection
+- **GiteaListReleases**: List releases with draft, pre-release, search and pagination filters
+- **GiteaCreateRelease**: Create a release from a tag and optional release metadata
+- **GiteaGetRelease**: Get release details by numeric release ID
+- **GiteaUpdateRelease**: Edit only the supplied release fields
+- **GiteaDeleteRelease**: Delete a release by numeric release ID
+- **GiteaGetLatestRelease**: Get the newest non-draft, non-prerelease release
+- **GiteaGetReleaseByTag**: Get release details by Git tag
+- **GiteaDeleteReleaseByTag**: Delete a release and its Git tag
+- **GiteaListReleaseAssets**: List files and external links attached to a release
+- **GiteaGetReleaseAsset**: Get one release asset's metadata
+- **GiteaCreateReleaseAsset**: Upload a binary asset or register an external asset URL
+- **GiteaUpdateReleaseAsset**: Rename an asset or update an external asset URL
+- **GiteaDeleteReleaseAsset**: Delete one asset from a release
 
 ### Context Compaction
 Inspect a chat's model context, manually compact it, and *recall*

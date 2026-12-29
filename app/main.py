@@ -81,6 +81,19 @@ A companion server for Open-WebUI that provides persistent tools for:
 - **GiteaGetPRPipeline**: Get pipeline status for a PR (check if CI passed)
 - **GiteaGetPipelineOutput**: Get full pipeline logs for a workflow run
 - **GiteaHealth**: Check Gitea connection
+- **GiteaListReleases**: List releases with filters and pagination
+- **GiteaCreateRelease**: Create a release from a tag and metadata
+- **GiteaGetRelease**: Get release details by numeric release ID
+- **GiteaUpdateRelease**: Edit only supplied release fields
+- **GiteaDeleteRelease**: Delete a release by numeric release ID
+- **GiteaGetLatestRelease**: Get the latest stable release
+- **GiteaGetReleaseByTag**: Get release details by Git tag
+- **GiteaDeleteReleaseByTag**: Delete a release and its Git tag
+- **GiteaListReleaseAssets**: List files and external links on a release
+- **GiteaGetReleaseAsset**: Get one release asset's metadata
+- **GiteaCreateReleaseAsset**: Upload binary or external release assets
+- **GiteaUpdateReleaseAsset**: Rename or update an external asset
+- **GiteaDeleteReleaseAsset**: Delete one release asset
 
 ## Context Recall
 - **ContextUsage**: Get context usage for a chat (server-computed

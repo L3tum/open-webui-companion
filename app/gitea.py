@@ -1,15 +1,19 @@
 """Gitea integration endpoints for Open-WebUI.
 
 Provides tools for repository management, file operations, issue tracking,
-pull requests, and commenting via the Gitea REST API.
+pull requests, comments, releases, and release assets via the Gitea REST API.
 """
 
 import base64
 import fnmatch
+from email.parser import BytesParser
+from email.policy import default
+from urllib.parse import parse_qs, quote
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.datastructures import QueryParams
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -164,6 +168,55 @@ _REVIEW_EVENT_MAP = {
 }
 
 
+class ReleaseCreate(BaseModel):
+    """Options for creating a repository release."""
+
+    tag_name: str = Field(..., min_length=1, description="Git tag for the release")
+    target_commitish: str = Field(
+        default="",
+        description="Commit or branch to tag (defaults to the repo default branch)",
+    )
+    name: str = Field(default="", description="Release title (defaults to the tag)")
+    body: str = Field(default="", description="Release notes in Markdown")
+    draft: bool = Field(default=False, description="Create a draft release")
+    prerelease: bool = Field(default=False, description="Mark as a pre-release")
+    hide_archive_links: bool = Field(
+        default=False, description="Hide source archive links in the release"
+    )
+
+
+class ReleaseUpdate(BaseModel):
+    """Optional fields for editing a release.
+
+    Only fields explicitly supplied by the caller are sent upstream. String
+    fields are forwarded when supplied. Forgejo ignores empty string values
+    when editing a release.
+    """
+
+    tag_name: str | None = Field(default=None, description="New Git tag")
+    target_commitish: str | None = Field(
+        default=None, description="New commit or branch to tag"
+    )
+    name: str | None = Field(default=None, description="New release title")
+    body: str | None = Field(default=None, description="New release notes")
+    draft: bool | None = Field(default=None, description="Set or clear draft state")
+    prerelease: bool | None = Field(
+        default=None, description="Set or clear pre-release state"
+    )
+    hide_archive_links: bool | None = Field(
+        default=None, description="Set or clear hidden archive links"
+    )
+
+
+class AssetUpdate(BaseModel):
+    """Metadata for an uploaded or external release asset."""
+
+    name: str | None = Field(default=None, description="New asset filename")
+    browser_download_url: str | None = Field(
+        default=None, description="New URL for an external asset"
+    )
+
+
 class ReviewCreate(BaseModel):
     """Schema for submitting a PR review."""
 
@@ -294,6 +347,37 @@ async def _gitea_request(method: str, url: str, **kwargs) -> dict | str:
             "Gitea API request error", method=method, url=str(url), error=str(e)
         )
         raise GiteaError(f"Failed to connect to Gitea: {e}") from e
+
+
+async def _gitea_response(method: str, url: str, **kwargs) -> Response:
+    """Proxy a Forgejo response without changing its body or status."""
+    settings.require_gitea_config()
+    headers = kwargs.pop("headers", {})
+    headers.setdefault("Authorization", settings.gitea_headers["Authorization"])
+    kwargs["headers"] = headers
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            upstream = await client.request(method, url, **kwargs)
+    except httpx.RequestError as e:
+        logger.error(
+            "Gitea API request error", method=method, url=str(url), error=str(e)
+        )
+        raise GiteaError(f"Failed to connect to Gitea: {e}") from e
+
+    content_type = upstream.headers.get("content-type")
+    response_headers = {"Content-Type": content_type} if content_type else None
+    logger.info(
+        "Gitea API response",
+        method=method,
+        url=str(url),
+        status_code=upstream.status_code,
+    )
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=response_headers,
+    )
 
 
 # ─── Repository endpoints ───────────────────────────────────────────────────
@@ -1561,4 +1645,389 @@ async def get_pipeline_output(
         or run_data.get("display_title", ""),
         jobs=jobs,
         logs=combined_logs,
+    )
+
+
+# ─── Release and release asset endpoints ───────────────────────────────────
+
+
+def _releases_url(owner: str, repo: str) -> str:
+    """Build the Forgejo releases URL without losing escaped path components."""
+    return (
+        f"{settings.gitea_api_url}/repos/{quote(owner, safe='')}/"
+        f"{quote(repo, safe='')}/releases"
+    )
+
+
+def _multipart_asset_metadata(
+    body: bytes, content_type: str
+) -> tuple[dict[str, str], bool, str]:
+    """Read only multipart metadata; the original body is forwarded intact."""
+    fields: dict[str, str] = {}
+    attachment_values: list[str] = []
+    attachment_filenames: list[str] = []
+    form_values: dict[str, list[str]] = {"name": [], "external_url": []}
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode(
+        "latin-1", errors="replace"
+    )
+    message = BytesParser(policy=default).parsebytes(header + body)
+    if not message.is_multipart():
+        return fields, False, ""
+
+    for part in message.iter_parts():
+        if part.get_content_disposition() != "form-data":
+            continue
+        field_name = part.get_param("name", header="content-disposition")
+        if not field_name:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        if field_name == "attachment":
+            part_filename = part.get_filename() or ""
+            value = payload.decode(
+                part.get_content_charset() or "utf-8", errors="replace"
+            )
+            if part_filename:
+                # Go's multipart FileName applies filepath.Base on Linux.
+                filename = part_filename.rstrip("/").rsplit("/", 1)[-1] or "/"
+                attachment_filenames.append(filename)
+            else:
+                # Go stores an empty multipart filename as a form value.
+                attachment_values.append(value)
+            continue
+        if field_name in {"name", "external_url"}:
+            form_values[field_name].append(
+                payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+            )
+
+    # FormFile succeeds only for the first actual file part named attachment.
+    has_attachment = bool(attachment_filenames)
+    filename = attachment_filenames[0] if has_attachment else ""
+    # Form values exclude file parts. Query values are merged by the caller
+    # before these multipart values so they retain their usual precedence.
+    for field_name, values in form_values.items():
+        if values:
+            fields[field_name] = values[0]
+    for value in attachment_values:
+        fields.setdefault("attachment", value)
+    return fields, has_attachment, filename
+
+
+def _asset_metadata(
+    body: bytes, content_type: str, query: QueryParams
+) -> tuple[dict[str, str], bool, str, str]:
+    """Return form values and upload kind without consuming the request stream."""
+    fields = {
+        key: query.getlist(key)[0]
+        for key in ("name", "external_url", "attachment")
+        if key in query
+    }
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type == "multipart/form-data":
+        multipart_fields, has_attachment, filename = _multipart_asset_metadata(
+            body, content_type
+        )
+        # Go's FormValue gives URL query values precedence over multipart
+        # form values. File parts are not form values and cannot override
+        # a query parameter named "attachment".
+        for key, value in multipart_fields.items():
+            fields.setdefault(key, value)
+        return fields, has_attachment, filename, media_type
+    if media_type == "application/x-www-form-urlencoded":
+        try:
+            parsed = parse_qs(body.decode("utf-8"), keep_blank_values=True)
+        except UnicodeDecodeError:
+            parsed = {}
+        for field_name in ("name", "external_url", "attachment"):
+            values = parsed.get(field_name)
+            if values:
+                # URL-encoded body values take precedence over query values.
+                fields[field_name] = values[0]
+
+    # Go server requests have a non-nil Body even when it is empty. Forgejo
+    # therefore treats every non-multipart body, including URL-encoded forms,
+    # as a raw attachment unless parsing above found an external-URL conflict.
+    return fields, True, "", media_type
+
+
+def _validate_asset_upload(
+    fields: dict[str, str], has_attachment: bool, filename: str, media_type: str
+) -> None:
+    """Validate only the rules that need metadata; forward everything else."""
+    if not has_attachment and not fields.get("external_url"):
+        raise GiteaError(
+            "One of 'attachment' or 'external_url' is required",
+            status_code=400,
+        )
+    if has_attachment and fields.get("external_url"):
+        raise GiteaError(
+            "'attachment' and 'external_url' are mutually exclusive",
+            status_code=400,
+        )
+    # Multipart uploads may use the filename on the attachment part as a
+    # fallback. Other uploads need an explicit ``name`` form/query value.
+    if (
+        has_attachment
+        and not fields.get("name")
+        and not (media_type == "multipart/form-data" and filename)
+    ):
+        raise GiteaError(
+            "Missing 'name' parameter for raw asset upload",
+            status_code=400,
+        )
+
+
+_ASSET_UPLOAD_OPENAPI = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Optional filename override",
+                        },
+                        "attachment": {
+                            "type": "string",
+                            "format": "binary",
+                            "description": "File bytes to attach",
+                        },
+                        "external_url": {
+                            "type": "string",
+                            "format": "uri",
+                            "description": "External asset URL; mutually exclusive with attachment",
+                        },
+                    },
+                }
+            },
+            "application/octet-stream": {
+                "schema": {"type": "string", "format": "binary"}
+            },
+            "application/x-www-form-urlencoded": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "external_url": {"type": "string", "format": "uri"},
+                    },
+                }
+            },
+        },
+    }
+}
+
+
+@router.get(
+    "/releases/{owner}/{repo}",
+    summary="List repository releases",
+    operation_id="GiteaListReleases",
+)
+async def list_releases(
+    owner: str,
+    repo: str,
+    draft: bool | None = Query(default=None, description="Filter draft state"),
+    pre_release: bool | None = Query(
+        default=None, alias="pre-release", description="Filter pre-release state"
+    ),
+    q: str | None = Query(default=None, description="Release title/tag search"),
+    page: int = Query(default=1, ge=1, description="Page number"),
+    limit: int = Query(default=30, ge=1, le=50, description="Items per page"),
+) -> Response:
+    """List releases, optionally filtering drafts, pre-releases, and text."""
+    params: dict[str, str | int | bool] = {"page": page, "limit": limit}
+    if draft is not None:
+        params["draft"] = draft
+    if pre_release is not None:
+        params["pre-release"] = pre_release
+    if q is not None:
+        params["q"] = q
+    return await _gitea_response("GET", _releases_url(owner, repo), params=params)
+
+
+@router.post(
+    "/releases/{owner}/{repo}",
+    summary="Create a repository release",
+    operation_id="GiteaCreateRelease",
+)
+async def create_release(owner: str, repo: str, release: ReleaseCreate) -> Response:
+    """Create a release from a Git tag and optional release metadata."""
+    return await _gitea_response(
+        "POST", _releases_url(owner, repo), json=release.model_dump()
+    )
+
+
+# Fixed paths must be registered before the numeric release-ID route.
+@router.get(
+    "/releases/{owner}/{repo}/latest",
+    summary="Get the latest repository release",
+    operation_id="GiteaGetLatestRelease",
+)
+async def get_latest_release(owner: str, repo: str) -> Response:
+    """Get the newest non-draft, non-prerelease release."""
+    return await _gitea_response("GET", f"{_releases_url(owner, repo)}/latest")
+
+
+@router.get(
+    "/releases/{owner}/{repo}/tags/{tag}",
+    summary="Get a release by tag",
+    operation_id="GiteaGetReleaseByTag",
+)
+async def get_release_by_tag(owner: str, repo: str, tag: str) -> Response:
+    """Get a release by its Git tag."""
+    return await _gitea_response(
+        "GET", f"{_releases_url(owner, repo)}/tags/{quote(tag, safe='')}"
+    )
+
+
+@router.delete(
+    "/releases/{owner}/{repo}/tags/{tag}",
+    summary="Delete a release by tag",
+    operation_id="GiteaDeleteReleaseByTag",
+)
+async def delete_release_by_tag(owner: str, repo: str, tag: str) -> Response:
+    """Delete a release and its tag by tag name."""
+    return await _gitea_response(
+        "DELETE", f"{_releases_url(owner, repo)}/tags/{quote(tag, safe='')}"
+    )
+
+
+@router.get(
+    "/releases/{owner}/{repo}/{release_id:int}",
+    summary="Get a release",
+    operation_id="GiteaGetRelease",
+)
+async def get_release(owner: str, repo: str, release_id: int) -> Response:
+    """Get release details by numeric release ID."""
+    return await _gitea_response("GET", f"{_releases_url(owner, repo)}/{release_id}")
+
+
+@router.patch(
+    "/releases/{owner}/{repo}/{release_id:int}",
+    summary="Update a release",
+    operation_id="GiteaUpdateRelease",
+)
+async def update_release(
+    owner: str,
+    repo: str,
+    release_id: int,
+    update: ReleaseUpdate,
+) -> Response:
+    """Update only the release fields explicitly supplied by the caller."""
+    payload = update.model_dump(exclude_unset=True, exclude_none=True)
+    return await _gitea_response(
+        "PATCH", f"{_releases_url(owner, repo)}/{release_id}", json=payload
+    )
+
+
+@router.delete(
+    "/releases/{owner}/{repo}/{release_id:int}",
+    summary="Delete a release",
+    operation_id="GiteaDeleteRelease",
+)
+async def delete_release(owner: str, repo: str, release_id: int) -> Response:
+    """Delete a release by numeric release ID."""
+    return await _gitea_response("DELETE", f"{_releases_url(owner, repo)}/{release_id}")
+
+
+@router.get(
+    "/releases/{owner}/{repo}/{release_id:int}/assets",
+    summary="List release assets",
+    operation_id="GiteaListReleaseAssets",
+)
+async def list_release_assets(owner: str, repo: str, release_id: int) -> Response:
+    """List all files and external links attached to a release."""
+    return await _gitea_response(
+        "GET", f"{_releases_url(owner, repo)}/{release_id}/assets"
+    )
+
+
+@router.get(
+    "/releases/{owner}/{repo}/{release_id:int}/assets/{asset_id:int}",
+    summary="Get a release asset",
+    operation_id="GiteaGetReleaseAsset",
+)
+async def get_release_asset(
+    owner: str, repo: str, release_id: int, asset_id: int
+) -> Response:
+    """Get one release asset's metadata."""
+    return await _gitea_response(
+        "GET",
+        f"{_releases_url(owner, repo)}/{release_id}/assets/{asset_id}",
+    )
+
+
+@router.post(
+    "/releases/{owner}/{repo}/{release_id:int}/assets",
+    summary="Upload a release asset",
+    operation_id="GiteaCreateReleaseAsset",
+    openapi_extra=_ASSET_UPLOAD_OPENAPI,
+)
+async def create_release_asset(
+    owner: str,
+    repo: str,
+    release_id: int,
+    request: Request,
+    name: str | None = Query(
+        default=None, description="Filename override, required for raw binary uploads"
+    ),
+    external_url: str | None = Query(
+        default=None, description="External asset URL for a raw request"
+    ),
+) -> Response:
+    """Upload an asset while preserving Forgejo's multipart/raw-body contract.
+
+    Multipart requests use an ``attachment`` file part and optional ``name``
+    and ``external_url`` fields. Raw ``application/octet-stream`` requests use
+    the request body as the file and the ``name`` query parameter as its
+    filename. ``external_url`` may instead be supplied as a form/query value.
+    The original body and content type are sent upstream unchanged.
+    """
+    body = await request.body()
+    content_type = request.headers.get("content-type", "")
+    fields, has_attachment, filename, media_type = _asset_metadata(
+        body, content_type, request.query_params
+    )
+    _validate_asset_upload(fields, has_attachment, filename, media_type)
+
+    headers = {"Content-Type": content_type} if content_type else {}
+    upstream_url = f"{_releases_url(owner, repo)}/{release_id}/assets"
+    if request.url.query:
+        upstream_url += f"?{request.url.query}"
+    return await _gitea_response("POST", upstream_url, content=body, headers=headers)
+
+
+@router.patch(
+    "/releases/{owner}/{repo}/{release_id:int}/assets/{asset_id:int}",
+    summary="Update a release asset",
+    operation_id="GiteaUpdateReleaseAsset",
+)
+async def update_release_asset(
+    owner: str,
+    repo: str,
+    release_id: int,
+    asset_id: int,
+    update: AssetUpdate,
+) -> Response:
+    """Rename an asset or update an external asset's download URL."""
+    payload = update.model_dump(exclude_unset=True, exclude_none=True)
+    return await _gitea_response(
+        "PATCH",
+        f"{_releases_url(owner, repo)}/{release_id}/assets/{asset_id}",
+        json=payload,
+    )
+
+
+@router.delete(
+    "/releases/{owner}/{repo}/{release_id:int}/assets/{asset_id:int}",
+    summary="Delete a release asset",
+    operation_id="GiteaDeleteReleaseAsset",
+)
+async def delete_release_asset(
+    owner: str, repo: str, release_id: int, asset_id: int
+) -> Response:
+    """Delete one asset from a release."""
+    return await _gitea_response(
+        "DELETE",
+        f"{_releases_url(owner, repo)}/{release_id}/assets/{asset_id}",
     )
