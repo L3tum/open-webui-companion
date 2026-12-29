@@ -20,6 +20,7 @@ from app.errors import add_error_handlers
 from app.gitea import router as gitea_router
 from app.inventory import router as inventory_router
 from app.logging import get_logger, setup_logging
+from app.routing import StripSlashesMiddleware
 from app.vetting import router as vetting_router
 
 # Setup structured logging first
@@ -150,6 +151,9 @@ Add this to your Open-WebUI model's system prompt:
     version="1.0.0",
     lifespan=lifespan,
 )
+
+# Match Forgejo's slash cleanup before Starlette performs route matching.
+app.add_middleware(StripSlashesMiddleware)
 
 # Add CORS middleware
 app.add_middleware(

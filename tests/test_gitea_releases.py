@@ -1,28 +1,89 @@
-"""Release and release-asset endpoint tests for app.gitea."""
+"""Contract tests for the raw Forgejo release and release-asset proxy."""
 
 from __future__ import annotations
+
+import json
 
 import httpx
 import pytest
 import respx
 
 from app.config import settings
+from app.main import app
 
 GITEA_API = "https://gitea.test/api/v1"
-RELEASES_URL = f"{GITEA_API}/repos/o/r/releases"
 COMPANION_RELEASES = "/gitea/releases/o/r"
-ASSETS_URL = f"{RELEASES_URL}/7/assets"
+RELEASES_TARGET = b"/api/v1/repos/o/r/releases"
+LATEST_TARGET = RELEASES_TARGET + b"/latest"
+TAG_TARGET = RELEASES_TARGET + b"/tags/v1"
+RELEASE_TARGET = RELEASES_TARGET + b"/7"
+ASSETS_TARGET = RELEASES_TARGET + b"/7/assets"
+ASSET_TARGET = ASSETS_TARGET + b"/9"
+
+UPSTREAM_BODY = b'{"source":"forgejo"}'
+UPLOAD_BODY = b"\x00\xff\x10binary\r\nbytes"
+
+
+@pytest.fixture
+def captured_requests():
+    return []
 
 
 @pytest.fixture
 def gitea_env(monkeypatch):
-    """Configure the companion to use the mocked Forgejo instance."""
+    """Point the companion at the Forgejo instance mocked by RESPX."""
     monkeypatch.setattr(settings, "GITEA_INSTANCE_URL", "https://gitea.test")
     monkeypatch.setattr(settings, "GITEA_TOKEN", "test-gitea-token")
 
 
+def _raw_url(raw: bytes) -> httpx.URL:
+    """Build a TestClient URL without letting HTTPX normalize its raw target.
+
+    In particular, this retains malformed percent escapes and a literal '#'
+    in the query. The private URI reference is used only to construct the ASGI
+    input; upstream assertions use the request's exact target extension.
+    """
+    url = httpx.URL("http://testserver")
+    path, separator, query = raw.partition(b"?")
+    url._uri_reference = url._uri_reference._replace(
+        path=path.decode("ascii"),
+        query=query.decode("ascii") if separator else None,
+    )
+    return url
+
+
+def _mock_upstream(
+    rx,
+    requests: list[httpx.Request],
+    method: str,
+    *,
+    status: int = 200,
+    content: bytes = UPSTREAM_BODY,
+    headers=None,
+):
+    """Match by method so URL normalization cannot hide a forwarding bug."""
+    route = rx.route(method=method)
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, content=content, headers=headers)
+
+    return route.mock(side_effect=capture)
+
+
+def _only_request(requests: list[httpx.Request]) -> httpx.Request:
+    assert len(requests) == 1
+    return requests[0]
+
+
+def _assert_target(request: httpx.Request, expected: bytes) -> None:
+    # httpcore receives this extension verbatim. request.url.raw_path may still
+    # reflect HTTPX's fragment and percent-encoding normalization.
+    assert request.extensions.get("target") == expected
+
+
 def _multipart(parts, boundary="release-boundary"):
-    """Build a multipart body without changing its binary field payloads."""
+    """Build multipart bytes without altering any field payload."""
     chunks = []
     for name, filename, value in parts:
         disposition = f'Content-Disposition: form-data; name="{name}"'
@@ -35,87 +96,262 @@ def _multipart(parts, boundary="release-boundary"):
     return b"".join(chunks)
 
 
-def test_list_releases_forwards_filters(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.get(RELEASES_URL).mock(
-            return_value=httpx.Response(200, json=[{"id": 7, "tag_name": "v1"}])
-        )
-        response = client.get(
-            COMPANION_RELEASES,
-            params={
-                "draft": "false",
-                "pre-release": "true",
-                "q": "v1",
-                "page": 2,
-                "limit": 5,
+EXPECTED_OPERATION_ROUTES = {
+    ("/gitea/releases/{owner}/{repo}", "GET"): "GiteaListReleases",
+    ("/gitea/releases/{owner}/{repo}", "POST"): "GiteaCreateRelease",
+    ("/gitea/releases/{owner}/{repo}/latest", "GET"): "GiteaGetLatestRelease",
+    ("/gitea/releases/{owner}/{repo}/tags/{tag:path}", "GET"): ("GiteaGetReleaseByTag"),
+    ("/gitea/releases/{owner}/{repo}/tags/{tag:path}", "DELETE"): (
+        "GiteaDeleteReleaseByTag"
+    ),
+    ("/gitea/releases/{owner}/{repo}/{release_id:int}", "GET"): "GiteaGetRelease",
+    ("/gitea/releases/{owner}/{repo}/{release_id:int}", "PATCH"): (
+        "GiteaUpdateRelease"
+    ),
+    ("/gitea/releases/{owner}/{repo}/{release_id:int}", "DELETE"): (
+        "GiteaDeleteRelease"
+    ),
+    ("/gitea/releases/{owner}/{repo}/{release_id:int}/assets", "GET"): (
+        "GiteaListReleaseAssets"
+    ),
+    ("/gitea/releases/{owner}/{repo}/{release_id:int}/assets/{asset_id:int}", "GET"): (
+        "GiteaGetReleaseAsset"
+    ),
+    ("/gitea/releases/{owner}/{repo}/{release_id:int}/assets", "POST"): (
+        "GiteaCreateReleaseAsset"
+    ),
+    (
+        "/gitea/releases/{owner}/{repo}/{release_id:int}/assets/{asset_id:int}",
+        "PATCH",
+    ): "GiteaUpdateReleaseAsset",
+    (
+        "/gitea/releases/{owner}/{repo}/{release_id:int}/assets/{asset_id:int}",
+        "DELETE",
+    ): "GiteaDeleteReleaseAsset",
+}
+
+
+CREATE_PAYLOAD = {
+    "tag_name": "v1.2.3",
+    "target_commitish": "main",
+    "name": "Version 1.2.3",
+    "body": "Release notes",
+    "draft": False,
+    "prerelease": True,
+    "hide_archive_links": True,
+}
+UPDATE_PAYLOAD = {
+    "tag_name": "v2",
+    "target_commitish": "main",
+    "name": "",
+    "body": "",
+    "draft": False,
+    "prerelease": True,
+    "hide_archive_links": False,
+}
+ASSET_UPDATE_PAYLOAD = {
+    "name": "renamed.bin",
+    "browser_download_url": "https://example.com/renamed.bin",
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            {
+                "operation": "GiteaListReleases",
+                "method": "GET",
+                "path": COMPANION_RELEASES,
+                "target": RELEASES_TARGET,
+                "request": {},
             },
+            id="GiteaListReleases",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaCreateRelease",
+                "method": "POST",
+                "path": COMPANION_RELEASES,
+                "target": RELEASES_TARGET,
+                "status": 201,
+                "request": {"json": CREATE_PAYLOAD},
+                "expected_json": CREATE_PAYLOAD,
+            },
+            id="GiteaCreateRelease",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaGetLatestRelease",
+                "method": "GET",
+                "path": f"{COMPANION_RELEASES}/latest",
+                "target": LATEST_TARGET,
+                "request": {},
+            },
+            id="GiteaGetLatestRelease",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaGetReleaseByTag",
+                "method": "GET",
+                "path": f"{COMPANION_RELEASES}/tags/v1",
+                "target": TAG_TARGET,
+                "request": {},
+            },
+            id="GiteaGetReleaseByTag",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaDeleteReleaseByTag",
+                "method": "DELETE",
+                "path": f"{COMPANION_RELEASES}/tags/v1",
+                "target": TAG_TARGET,
+                "status": 204,
+                "content": b"",
+                "request": {},
+            },
+            id="GiteaDeleteReleaseByTag",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaGetRelease",
+                "method": "GET",
+                "path": f"{COMPANION_RELEASES}/7",
+                "target": RELEASE_TARGET,
+                "request": {},
+            },
+            id="GiteaGetRelease",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaUpdateRelease",
+                "method": "PATCH",
+                "path": f"{COMPANION_RELEASES}/7",
+                "target": RELEASE_TARGET,
+                "request": {"json": UPDATE_PAYLOAD},
+                "expected_json": UPDATE_PAYLOAD,
+            },
+            id="GiteaUpdateRelease",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaDeleteRelease",
+                "method": "DELETE",
+                "path": f"{COMPANION_RELEASES}/7",
+                "target": RELEASE_TARGET,
+                "status": 204,
+                "content": b"",
+                "request": {},
+            },
+            id="GiteaDeleteRelease",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaListReleaseAssets",
+                "method": "GET",
+                "path": f"{COMPANION_RELEASES}/7/assets",
+                "target": ASSETS_TARGET,
+                "request": {},
+            },
+            id="GiteaListReleaseAssets",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaGetReleaseAsset",
+                "method": "GET",
+                "path": f"{COMPANION_RELEASES}/7/assets/9",
+                "target": ASSET_TARGET,
+                "request": {},
+            },
+            id="GiteaGetReleaseAsset",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaCreateReleaseAsset",
+                "method": "POST",
+                "path": f"{COMPANION_RELEASES}/7/assets",
+                "target": ASSETS_TARGET,
+                "status": 201,
+                "request": {
+                    "content": UPLOAD_BODY,
+                    "headers": {"content-type": "application/octet-stream"},
+                },
+                "expected_content": UPLOAD_BODY,
+            },
+            id="GiteaCreateReleaseAsset",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaUpdateReleaseAsset",
+                "method": "PATCH",
+                "path": f"{COMPANION_RELEASES}/7/assets/9",
+                "target": ASSET_TARGET,
+                "status": 201,
+                "request": {"json": ASSET_UPDATE_PAYLOAD},
+                "expected_json": ASSET_UPDATE_PAYLOAD,
+            },
+            id="GiteaUpdateReleaseAsset",
+        ),
+        pytest.param(
+            {
+                "operation": "GiteaDeleteReleaseAsset",
+                "method": "DELETE",
+                "path": f"{COMPANION_RELEASES}/7/assets/9",
+                "target": ASSET_TARGET,
+                "status": 204,
+                "content": b"",
+                "request": {},
+            },
+            id="GiteaDeleteReleaseAsset",
+        ),
+    ],
+)
+def test_all_thirteen_release_operations_proxy_to_forgejo(
+    client, gitea_env, captured_requests, case
+):
+    status = case.get("status", 200)
+    content = case.get("content", UPSTREAM_BODY)
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(
+            rx, captured_requests, case["method"], status=status, content=content
+        )
+        response = client.request(
+            case["method"], case["path"], follow_redirects=False, **case["request"]
         )
 
-    assert response.status_code == 200
-    assert response.json() == [{"id": 7, "tag_name": "v1"}]
-    params = upstream.calls[0].request.url.params
-    assert params["draft"] == "false"
-    assert params["pre-release"] == "true"
-    assert params["q"] == "v1"
-    assert params["page"] == "2"
-    assert params["limit"] == "5"
+    assert response.status_code == status
+    assert response.content == content
+    request = _only_request(captured_requests)
+    assert request.method == case["method"]
+    _assert_target(request, case["target"])
+    assert request.headers["authorization"] == "token test-gitea-token"
+    if "expected_json" in case:
+        assert json.loads(request.content) == case["expected_json"]
+    elif "expected_content" in case:
+        assert request.content == case["expected_content"]
+    else:
+        assert request.content == b""
 
 
-@pytest.mark.parametrize("limit", [1, 30, 50])
-def test_list_releases_pagination_boundaries(client, gitea_env, limit):
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.get(RELEASES_URL).mock(return_value=httpx.Response(200, json=[]))
-        response = client.get(COMPANION_RELEASES, params={"limit": limit})
-
-    assert response.status_code == 200
-    params = upstream.calls[0].request.url.params
-    assert params["page"] == "1"
-    assert params["limit"] == str(limit)
-
-
-@pytest.mark.parametrize("query", ["limit=0", "limit=51", "page=0"])
-def test_list_releases_rejects_invalid_pagination(client, gitea_env, query):
-    with respx.mock(assert_all_called=False) as rx:
-        response = client.get(f"{COMPANION_RELEASES}?{query}")
-
-    assert response.status_code == 422
-    assert not rx.calls
-
-
-def test_create_release_forwards_all_supported_fields(client, gitea_env):
-    payload = {
-        "tag_name": "v1.2.3",
-        "target_commitish": "main",
-        "name": "Version 1.2.3",
-        "body": "Release notes",
-        "draft": False,
-        "prerelease": True,
-        "hide_archive_links": True,
+def test_release_operation_ids_and_route_patterns_are_stable():
+    actual = {
+        (route.path, method): route.operation_id
+        for route in app.routes
+        if getattr(route, "path", "").startswith("/gitea/releases/")
+        for method in route.methods
     }
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(RELEASES_URL).mock(
-            return_value=httpx.Response(201, json={"id": 7, **payload})
-        )
-        response = client.post(COMPANION_RELEASES, json=payload)
-
-    assert response.status_code == 201
-    assert response.json()["id"] == 7
-    assert upstream.calls[0].request.headers["authorization"] == (
-        "token test-gitea-token"
-    )
-    assert upstream.calls[0].request.content
-    assert __import__("json").loads(upstream.calls[0].request.content) == payload
+    assert actual == EXPECTED_OPERATION_ROUTES
 
 
-def test_create_release_supplies_forgejo_defaults(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(RELEASES_URL).mock(
-            return_value=httpx.Response(201, json={"id": 7})
-        )
+def test_create_release_retains_model_defaults(client, gitea_env, captured_requests):
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "POST", status=201)
         response = client.post(COMPANION_RELEASES, json={"tag_name": "v1"})
 
     assert response.status_code == 201
-    assert __import__("json").loads(upstream.calls[0].request.content) == {
+    request = _only_request(captured_requests)
+    _assert_target(request, RELEASES_TARGET)
+    assert json.loads(request.content) == {
         "tag_name": "v1",
         "target_commitish": "",
         "name": "",
@@ -126,430 +362,317 @@ def test_create_release_supplies_forgejo_defaults(client, gitea_env):
     }
 
 
-def test_update_release_forwards_only_supplied_fields(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.patch(f"{RELEASES_URL}/7").mock(
-            return_value=httpx.Response(200, json={"id": 7, "name": "Renamed"})
-        )
+def test_update_release_excludes_unset_and_none_fields(
+    client, gitea_env, captured_requests
+):
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "PATCH")
         response = client.patch(
             f"{COMPANION_RELEASES}/7",
             json={"name": "Renamed", "draft": False, "body": None},
         )
 
     assert response.status_code == 200
-    assert __import__("json").loads(upstream.calls[0].request.content) == {
-        "name": "Renamed",
-        "draft": False,
-    }
+    request = _only_request(captured_requests)
+    _assert_target(request, RELEASE_TARGET)
+    assert json.loads(request.content) == {"name": "Renamed", "draft": False}
+
+
+def test_update_asset_excludes_unset_and_none_fields(
+    client, gitea_env, captured_requests
+):
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "PATCH")
+        response = client.patch(
+            f"{COMPANION_RELEASES}/7/assets/9",
+            json={"name": "renamed.bin", "browser_download_url": None},
+        )
+
+    assert response.status_code == 200
+    request = _only_request(captured_requests)
+    _assert_target(request, ASSET_TARGET)
+    assert json.loads(request.content) == {"name": "renamed.bin"}
+
+
+def test_list_releases_forwards_raw_query_bytes_without_normalization(
+    client,
+    gitea_env,
+    captured_requests,
+):
+    query = b"page=0&limit=51&page=2&empty=&q=a+b&&bad=%&short=%2&badhex=%GG&hash=#z&"
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "GET")
+        response = client.get(
+            _raw_url(b"/gitea/releases/o/r?" + query), follow_redirects=False
+        )
+
+    assert response.status_code == 200
+    request = _only_request(captured_requests)
+    _assert_target(request, RELEASES_TARGET + b"?" + query)
 
 
 @pytest.mark.parametrize(
-    ("suffix", "upstream_suffix"),
+    "query",
     [
-        ("/7", "/7"),
-        ("/latest", "/latest"),
-        ("/tags/v1.2.3", "/tags/v1.2.3"),
+        b"page=0",
+        b"page=-1",
+        b"page=not-a-number",
+        b"limit=0",
+        b"limit=51",
+        b"limit=not-a-number",
     ],
 )
-def test_get_release_routes(client, gitea_env, suffix, upstream_suffix):
-    with respx.mock(assert_all_called=False) as rx:
-        rx.get(f"{RELEASES_URL}{upstream_suffix}").mock(
-            return_value=httpx.Response(200, json={"id": 7})
-        )
-        response = client.get(f"{COMPANION_RELEASES}{suffix}")
-
-    assert response.status_code == 200
-    assert response.json() == {"id": 7}
-
-
-@pytest.mark.parametrize("suffix", ["/7", "/tags/v1.2.3"])
-def test_delete_release_routes_preserve_empty_204(client, gitea_env, suffix):
-    upstream_suffix = suffix
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.delete(f"{RELEASES_URL}{upstream_suffix}").mock(
-            return_value=httpx.Response(204)
-        )
-        response = client.delete(f"{COMPANION_RELEASES}{suffix}")
-
-    assert response.status_code == 204
-    assert response.content == b""
-    assert upstream.called
-
-
-def test_list_release_assets(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        rx.get(ASSETS_URL).mock(
-            return_value=httpx.Response(200, json=[{"id": 9, "name": "a.bin"}])
-        )
-        response = client.get(f"{COMPANION_RELEASES}/7/assets")
-
-    assert response.status_code == 200
-    assert response.json() == [{"id": 9, "name": "a.bin"}]
-
-
-def test_get_release_asset(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        rx.get(f"{ASSETS_URL}/9").mock(
-            return_value=httpx.Response(200, json={"id": 9, "name": "a.bin"})
-        )
-        response = client.get(f"{COMPANION_RELEASES}/7/assets/9")
-
-    assert response.status_code == 200
-    assert response.json()["id"] == 9
-
-
-def test_update_release_asset_preserves_201_response(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.patch(f"{ASSETS_URL}/9").mock(
-            return_value=httpx.Response(201, json={"id": 9, "name": "renamed.bin"})
-        )
-        response = client.patch(
-            f"{COMPANION_RELEASES}/7/assets/9",
-            json={"name": "renamed.bin"},
-        )
-
-    assert response.status_code == 201
-    assert response.json()["name"] == "renamed.bin"
-    assert __import__("json").loads(upstream.calls[0].request.content) == {
-        "name": "renamed.bin"
-    }
-
-
-def test_delete_release_asset_preserves_empty_204(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        rx.delete(f"{ASSETS_URL}/9").mock(return_value=httpx.Response(204))
-        response = client.delete(f"{COMPANION_RELEASES}/7/assets/9")
-
-    assert response.status_code == 204
-    assert response.content == b""
-
-
-def test_raw_asset_upload_preserves_binary_body_and_query(client, gitea_env):
-    payload = b"\x00\xff\x10binary\r\nbytes"
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9, "name": "payload.bin"})
-        )
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?name=payload.bin",
-            content=payload,
-            headers={"content-type": "application/octet-stream"},
-        )
-
-    assert response.status_code == 201
-    assert response.json()["id"] == 9
-    request = upstream.calls[0].request
-    assert request.content == payload
-    assert request.headers["content-type"] == "application/octet-stream"
-    assert request.url.params["name"] == "payload.bin"
-
-
-def test_raw_asset_upload_requires_name(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets",
-            content=b"binary",
-            headers={"content-type": "application/octet-stream"},
-        )
-
-    assert response.status_code == 400
-    assert response.json()["error"] is True
-    assert not rx.calls
-
-
-def test_raw_asset_upload_rejects_external_url(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?name=payload.bin"
-            "&external_url=https://example.com/payload.bin",
-            content=b"binary",
-            headers={"content-type": "application/octet-stream"},
-        )
-
-    assert response.status_code == 400
-    assert not rx.calls
-
-
-def test_multipart_upload_preserves_body_and_uses_filename_fallback(client, gitea_env):
-    payload = _multipart([("attachment", "payload.bin", b"\x00\xffmultipart\r\nbytes")])
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9})
-        )
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets",
-            content=payload,
-            headers={
-                "content-type": ("multipart/form-data; boundary=release-boundary")
-            },
-        )
-
-    assert response.status_code == 201
-    request = upstream.calls[0].request
-    assert request.content == payload
-    assert request.headers["content-type"] == (
-        "multipart/form-data; boundary=release-boundary"
-    )
-
-
-@pytest.mark.parametrize("query_external_url", [False, True])
-def test_multipart_upload_rejects_attachment_and_external_url(
-    client, gitea_env, query_external_url
+def test_list_releases_delegates_invalid_pagination_to_forgejo(
+    client, gitea_env, captured_requests, query
 ):
-    payload = _multipart(
-        [
-            ("attachment", "payload.bin", b"binary"),
-            (
-                "external_url",
-                None,
-                "" if query_external_url else "https://example.com/a",
-            ),
-        ]
-    )
-    query = "?external_url=https://example.com/a" if query_external_url else ""
-    with respx.mock(assert_all_called=False) as rx:
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets{query}",
-            content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "GET")
+        response = client.get(
+            _raw_url(b"/gitea/releases/o/r?" + query), follow_redirects=False
         )
 
-    assert response.status_code == 400
-    assert not rx.calls
+    assert response.status_code == 200
+    _assert_target(_only_request(captured_requests), RELEASES_TARGET + b"?" + query)
 
 
-def test_multipart_external_url_upload_is_forwarded(client, gitea_env):
-    payload = _multipart(
-        [
-            ("name", None, "download.zip"),
-            ("external_url", None, "https://example.com/download.zip"),
-        ]
-    )
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9, "type": "external"})
+def test_list_releases_preserves_a_trailing_empty_query_delimiter(
+    client,
+    gitea_env,
+    captured_requests,
+):
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "GET")
+        response = client.get(_raw_url(b"/gitea/releases/o/r?"), follow_redirects=False)
+
+    assert response.status_code == 200
+    _assert_target(_only_request(captured_requests), RELEASES_TARGET + b"?")
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.parametrize(
+    ("escaped_tag", "expected_tag"),
+    [
+        (b"a%2Fb", b"a%2Fb"),
+        (b"a%252Fb", b"a%252Fb"),
+        (b"a%2fb", b"a%2fb"),
+        (b"a%252fb", b"a%252fb"),
+    ],
+)
+def test_by_tag_paths_preserve_escaped_slashes_and_escape_case(
+    client, gitea_env, captured_requests, method, escaped_tag, expected_tag
+):
+    path = b"/gitea/releases/o/r/tags/" + escaped_tag
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(
+            rx, captured_requests, method, status=204 if method == "DELETE" else 200
         )
+        response = client.request(method, _raw_url(path), follow_redirects=False)
+
+    assert response.status_code == (204 if method == "DELETE" else 200)
+    request = _only_request(captured_requests)
+    _assert_target(request, RELEASES_TARGET + b"/tags/" + expected_tag)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/gitea/releases/o/r/tags/v1/extra",
+        "/gitea/releases/o/r/tags/a/b",
+    ],
+)
+def test_literal_extra_tag_segments_are_rejected_without_upstream_call(
+    client, gitea_env, captured_requests, path
+):
+    with respx.mock(assert_all_called=False, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "GET")
+        response = client.get(path, follow_redirects=False)
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Release tag not found"
+    assert not captured_requests
+
+
+@pytest.mark.parametrize(
+    ("method", "raw_path", "expected_target"),
+    [
+        (
+            "GET",
+            b"/gitea/releases//o///r/7/assets/9///?name=a+b",
+            ASSET_TARGET + b"?name=a+b",
+        ),
+        (
+            "GET",
+            b"/gitea//releases///o//r///?page=0",
+            RELEASES_TARGET + b"?page=0",
+        ),
+        (
+            "GET",
+            b"/gitea/releases/o/r/tags/a%2Fb///",
+            RELEASES_TARGET + b"/tags/a%2Fb",
+        ),
+    ],
+)
+def test_slash_cleanup_happens_before_release_routing(
+    client, gitea_env, captured_requests, method, raw_path, expected_target
+):
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, method)
+        response = client.request(method, _raw_url(raw_path), follow_redirects=False)
+
+    assert response.status_code == 200
+    _assert_target(_only_request(captured_requests), expected_target)
+
+
+def test_raw_asset_upload_forwards_binary_and_query_without_name_validation(
+    client,
+    gitea_env,
+    captured_requests,
+):
+    query = b"external_url=not-a-url&attachment=also-not-a-file&empty="
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "POST", status=201)
         response = client.post(
-            f"{COMPANION_RELEASES}/7/assets",
-            content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
+            _raw_url(b"/gitea/releases/o/r/7/assets?" + query),
+            content=UPLOAD_BODY,
+            headers={"content-type": "application/octet-stream"},
+            follow_redirects=False,
         )
 
     assert response.status_code == 201
-    assert upstream.calls[0].request.content == payload
+    request = _only_request(captured_requests)
+    assert request.content == UPLOAD_BODY
+    assert request.headers["content-type"] == "application/octet-stream"
+    _assert_target(request, ASSETS_TARGET + b"?" + query)
 
 
-def test_urlencoded_external_url_is_a_raw_attachment(client, gitea_env):
-    payload = b"name=download.zip&external_url=https%3A%2F%2Fexample.com%2Fa.zip"
-    with respx.mock(assert_all_called=False) as rx:
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?name=query-name.zip",
-            content=payload,
-            headers={"content-type": "application/x-www-form-urlencoded"},
-        )
-
-    assert response.status_code == 400
-    assert response.json()["detail"] == (
-        "'attachment' and 'external_url' are mutually exclusive"
-    )
-    assert not rx.calls
-
-
-def test_empty_multipart_filename_is_not_an_attachment(client, gitea_env):
-    payload = _multipart([("attachment", "", b"binary")])
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9, "name": "fallback.bin"})
-        )
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?external_url=https://example.com/fallback.bin",
-            content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
-        )
-
-    assert response.status_code == 201
-    request = upstream.calls[0].request
-    assert request.content == payload
-    assert request.headers["content-type"] == (
-        "multipart/form-data; boundary=release-boundary"
-    )
-
-
-def test_multipart_repeated_values_use_first_value(client, gitea_env):
+def test_multipart_asset_upload_is_forwarded_byte_for_byte(
+    client, gitea_env, captured_requests
+):
     payload = _multipart(
         [
             ("name", None, "first.bin"),
             ("name", None, "second.bin"),
             ("external_url", None, ""),
             ("external_url", None, "https://example.com/ignored"),
-            ("attachment", "dir/payload.bin", b"payload"),
+            ("attachment", "/tmp/payload.bin", b"\x00\xffpayload\r\n"),
         ]
     )
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9})
-        )
+    content_type = "multipart/form-data; boundary=release-boundary"
+    query = b"name=query.bin&external_url=https://example.com/also-ignored"
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "POST", status=201)
         response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?name=query.bin&name=ignored.bin",
+            _raw_url(b"/gitea/releases/o/r/7/assets?" + query),
             content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
-        )
-
-    # The query's first value wins over all multipart values. The first empty
-    # multipart external_url does not conflict with the attachment.
-    assert response.status_code == 201
-    assert upstream.calls[0].request.content == payload
-
-
-def test_multipart_repeated_empty_name_uses_filename_fallback(client, gitea_env):
-    payload = _multipart(
-        [
-            ("attachment", "/tmp/payload.bin", b"payload"),
-            ("name", None, ""),
-            ("name", None, "ignored.bin"),
-        ]
-    )
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9, "name": "payload.bin"})
-        )
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets",
-            content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
-        )
-
-    # The first empty name value triggers Forgejo's filename fallback; later
-    # repeated values do not replace it.
-    assert response.status_code == 201
-    assert upstream.calls[0].request.content == payload
-
-
-def test_query_attachment_does_not_hide_multipart_file(client, gitea_env):
-    payload = _multipart([("attachment", "payload.bin", b"payload")])
-    with respx.mock(assert_all_called=False) as rx:
-        rx.post(ASSETS_URL).mock(return_value=httpx.Response(201, json={"id": 9}))
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?attachment=not-a-file&"
-            "external_url=https://example.com/ignored",
-            content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
-        )
-
-    # A query value named attachment is only a form value; the actual file
-    # part still makes the attachment and external URL mutually exclusive.
-    assert response.status_code == 400
-    assert not rx.calls
-
-
-def test_empty_multipart_attachment_then_real_file(client, gitea_env):
-    payload = _multipart(
-        [
-            ("attachment", "", b"form-value"),
-            ("attachment", "payload.bin", b"payload"),
-        ]
-    )
-    with respx.mock(assert_all_called=False) as rx:
-        rx.post(ASSETS_URL).mock(return_value=httpx.Response(201, json={"id": 9}))
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?external_url=https://example.com/ignored",
-            content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
-        )
-
-    # FormFile finds the later real file even when an earlier empty-filename
-    # part supplied a value named attachment.
-    assert response.status_code == 400
-    assert not rx.calls
-
-
-def test_multipart_attachment_filename_path_is_stripped(client, gitea_env):
-    from app.gitea import _multipart_asset_metadata
-
-    payload = _multipart([("attachment", "/tmp/payload.bin", b"payload")])
-    _, has_attachment, filename = _multipart_asset_metadata(
-        payload, "multipart/form-data; boundary=release-boundary"
-    )
-    assert has_attachment
-    assert filename == "payload.bin"
-
-    payload = _multipart(
-        [("attachment", "/tmp/payload.bin", b"payload"), ("external_url", None, "")]
-    )
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9, "name": "payload.bin"})
-        )
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets",
-            content=payload,
-            headers={"content-type": "multipart/form-data; boundary=release-boundary"},
+            headers={"content-type": content_type},
+            follow_redirects=False,
         )
 
     assert response.status_code == 201
-    assert upstream.calls[0].request.content == payload
+    request = _only_request(captured_requests)
+    assert request.content == payload
+    assert request.headers["content-type"] == content_type
+    _assert_target(request, ASSETS_TARGET + b"?" + query)
 
 
-@pytest.mark.parametrize(
-    ("query", "expected_detail"),
-    [
-        ("", "Missing 'name' parameter for raw asset upload"),
-        (
-            "?name=empty.bin&external_url=https%3A%2F%2Fexample.com%2Fempty.bin",
-            "'attachment' and 'external_url' are mutually exclusive",
-        ),
-    ],
-)
-def test_empty_raw_body_is_still_an_attachment(
-    client, gitea_env, query, expected_detail
+def test_asset_upload_preserves_explicitly_empty_content_type(
+    client, gitea_env, captured_requests
 ):
-    with respx.mock(assert_all_called=False) as rx:
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "POST", status=201)
         response = client.post(
-            f"{COMPANION_RELEASES}/7/assets{query}",
-            content=b"",
-            headers={"content-type": "application/octet-stream"},
-        )
-
-    assert response.status_code == 400
-    assert response.json()["detail"] == expected_detail
-    assert not rx.calls
-
-
-def test_raw_upload_without_content_type_is_forwarded_exactly(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        upstream = rx.post(ASSETS_URL).mock(
-            return_value=httpx.Response(201, json={"id": 9, "name": "payload.bin"})
-        )
-        response = client.post(
-            f"{COMPANION_RELEASES}/7/assets?name=payload.bin",
-            content=b"\x00\xffpayload",
+            _raw_url(b"/gitea/releases/o/r/7/assets?"),
+            content=b"\x00\xff",
             headers={"content-type": ""},
+            follow_redirects=False,
         )
 
     assert response.status_code == 201
-    request = upstream.calls[0].request
-    assert request.content == b"\x00\xffpayload"
-    assert "content-type" not in request.headers
+    request = _only_request(captured_requests)
+    assert request.content == b"\x00\xff"
+    assert "content-type" in request.headers
+    assert request.headers["content-type"] == ""
+    _assert_target(request, ASSETS_TARGET + b"?")
 
 
-def test_upstream_error_status_body_and_content_type_are_preserved(client, gitea_env):
-    body = b'{"message":"release not found"}'
-    with respx.mock(assert_all_called=False) as rx:
-        rx.get(f"{RELEASES_URL}/404").mock(
-            return_value=httpx.Response(
-                404, content=body, headers={"content-type": "application/json"}
-            )
+@pytest.mark.parametrize("accept", ["application/json", "", "text/plain"])
+def test_accept_header_is_forwarded_including_explicitly_empty_values(
+    client, gitea_env, captured_requests, accept
+):
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(rx, captured_requests, "GET")
+        response = client.get(COMPANION_RELEASES, headers={"accept": accept})
+
+    assert response.status_code == 200
+    request = _only_request(captured_requests)
+    assert "accept" in request.headers
+    assert request.headers["accept"] == accept
+    assert request.headers["authorization"] == "token test-gitea-token"
+
+
+def test_upstream_status_body_and_end_to_end_headers_are_preserved(
+    client,
+    gitea_env,
+    captured_requests,
+):
+    body = b"\x00upstream\r\nbody\xff"
+    upstream_headers = [
+        ("Link", '<https://gitea.test/next>; rel="next"'),
+        ("X-Total-Count", "42"),
+        ("Access-Control-Expose-Headers", "Link, X-Total-Count"),
+        ("Content-Type", "application/octet-stream"),
+        ("X-End-To-End", "yes"),
+        ("Connection", "X-Hop, keep-alive"),
+        ("X-Hop", "drop"),
+        ("Keep-Alive", "timeout=5"),
+        ("Proxy-Authenticate", "test"),
+        ("Proxy-Authorization", "test"),
+        ("TE", "trailers"),
+        ("Trailer", "X-Hop"),
+        ("Transfer-Encoding", "chunked"),
+        ("Upgrade", "test"),
+        ("Content-Encoding", "identity"),
+        ("Content-Length", "999"),
+    ]
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        _mock_upstream(
+            rx,
+            captured_requests,
+            "GET",
+            status=206,
+            content=body,
+            headers=upstream_headers,
         )
-        response = client.get(f"{COMPANION_RELEASES}/404")
+        response = client.get(COMPANION_RELEASES)
 
-    assert response.status_code == 404
+    assert response.status_code == 206
     assert response.content == body
-    assert response.headers["content-type"] == "application/json"
+    assert response.headers["link"] == '<https://gitea.test/next>; rel="next"'
+    assert response.headers["x-total-count"] == "42"
+    assert response.headers["access-control-expose-headers"] == ("Link, X-Total-Count")
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["x-end-to-end"] == "yes"
+    assert response.headers["content-length"] == str(len(body))
+    removed = {
+        "connection",
+        "x-hop",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-encoding",
+    }
+    assert removed.isdisjoint(response.headers.keys())
 
 
-def test_connection_failure_returns_companion_502(client, gitea_env):
-    with respx.mock(assert_all_called=False) as rx:
-        rx.get(RELEASES_URL).mock(side_effect=httpx.ConnectError("unreachable"))
+def test_connection_failure_becomes_a_companion_502(
+    client, gitea_env, captured_requests
+):
+    with respx.mock(assert_all_called=True, assert_all_mocked=True) as rx:
+        rx.route(method="GET").mock(side_effect=httpx.ConnectError("unreachable"))
         response = client.get(COMPANION_RELEASES)
 
     assert response.status_code == 502

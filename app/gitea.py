@@ -6,19 +6,17 @@ pull requests, comments, releases, and release assets via the Gitea REST API.
 
 import base64
 import fnmatch
-from email.parser import BytesParser
-from email.policy import default
-from urllib.parse import parse_qs, quote
+from urllib.parse import quote, quote_from_bytes
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.datastructures import QueryParams
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.errors import GiteaError
 from app.logging import get_logger
+from app.routing import sanitize_raw_path as _sanitize_raw_path
 
 logger = get_logger(__name__)
 
@@ -356,6 +354,13 @@ async def _gitea_response(method: str, url: str, **kwargs) -> Response:
     headers.setdefault("Authorization", settings.gitea_headers["Authorization"])
     kwargs["headers"] = headers
 
+    target = kwargs.pop("target", None)
+    if target is not None:
+        # HTTPX otherwise re-encodes the URL and drops literal '#' text after
+        # the query delimiter. httpcore's target extension is the original
+        # request-target and preserves all valid bytes (including '#').
+        kwargs["extensions"] = {**kwargs.get("extensions", {}), "target": target}
+
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             upstream = await client.request(method, url, **kwargs)
@@ -365,19 +370,45 @@ async def _gitea_response(method: str, url: str, **kwargs) -> Response:
         )
         raise GiteaError(f"Failed to connect to Gitea: {e}") from e
 
-    content_type = upstream.headers.get("content-type")
-    response_headers = {"Content-Type": content_type} if content_type else None
+    hop_by_hop = {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+    connection_options = {
+        option.strip().lower()
+        for value in upstream.headers.get_list("connection")
+        for option in value.split(",")
+    }
+    # httpx has already decoded the body, so its framing metadata no longer
+    # describes `upstream.content`. Starlette recalculates Content-Length.
+    response_headers = [
+        (key, value)
+        for key, value in upstream.headers.raw
+        if key.decode("latin-1").lower() not in hop_by_hop | connection_options
+        and key.lower() not in {b"content-length", b"content-encoding"}
+    ]
     logger.info(
         "Gitea API response",
         method=method,
         url=str(url),
         status_code=upstream.status_code,
     )
-    return Response(
+    response = Response(
         content=upstream.content,
         status_code=upstream.status_code,
-        headers=response_headers,
     )
+    response.raw_headers = response_headers
+    if upstream.status_code >= 200 and upstream.status_code not in {204, 304}:
+        response.raw_headers.append(
+            (b"content-length", str(len(upstream.content)).encode("ascii"))
+        )
+    return response
 
 
 # ─── Repository endpoints ───────────────────────────────────────────────────
@@ -1651,6 +1682,14 @@ async def get_pipeline_output(
 # ─── Release and release asset endpoints ───────────────────────────────────
 
 
+# HTTPX's ordinary URL parser treats '#' as a fragment and does not expose a
+# public raw-target override. Keep a visible, safely quoted URL for HTTPX and
+# RESPX, then pass the original request target through httpcore's extension.
+_URL_PATH_SAFE = "!$&'()*+,-./:;=@[]_~%"
+_URL_QUERY_SAFE = "!$&'()*+,-./:;=?@[]_~%"
+_FALLBACK_PATH_SAFE = _URL_PATH_SAFE.replace("%", "")
+
+
 def _releases_url(owner: str, repo: str) -> str:
     """Build the Forgejo releases URL without losing escaped path components."""
     return (
@@ -1659,124 +1698,267 @@ def _releases_url(owner: str, repo: str) -> str:
     )
 
 
-def _multipart_asset_metadata(
-    body: bytes, content_type: str
-) -> tuple[dict[str, str], bool, str]:
-    """Read only multipart metadata; the original body is forwarded intact."""
-    fields: dict[str, str] = {}
-    attachment_values: list[str] = []
-    attachment_filenames: list[str] = []
-    form_values: dict[str, list[str]] = {"name": [], "external_url": []}
-    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode(
-        "latin-1", errors="replace"
+def _raw_path(scope: dict) -> bytes:
+    """Return the escaped, root-relative request path without its query.
+
+    Uvicorn supplies ``raw_path`` before percent decoding. Starlette matches
+    the decoded ``path`` instead. The fallback is necessarily lossy when an
+    ASGI server omits ``raw_path``; Uvicorn and TestClient provide it.
+    """
+    root_path = scope.get("root_path", "")
+    decoded_path = scope.get("path", "/")
+    if root_path and decoded_path.startswith(root_path):
+        decoded_path = decoded_path[len(root_path) :] or "/"
+
+    raw_path = scope.get("raw_path")
+    if raw_path is None:
+        # Quote a decoded literal '%' as '%25'. This retains the distinction
+        # between a decoded '%2F' (from %252F) and an actual encoded slash.
+        raw_path = quote(decoded_path, safe=_FALLBACK_PATH_SAFE).encode("ascii")
+    else:
+        raw_path = raw_path.split(b"?", 1)[0]
+        if root_path:
+            roots = {
+                root_path.encode("utf-8"),
+                quote(root_path, safe=_URL_PATH_SAFE).encode("ascii"),
+            }
+            for root in roots:
+                if root and raw_path.startswith(root):
+                    raw_path = raw_path[len(root) :] or b"/"
+                    break
+    return _sanitize_raw_path(raw_path)
+
+
+def _raw_query(scope: dict) -> tuple[bytes, bool]:
+    """Return raw query bytes and whether a query delimiter was present.
+
+    Some ASGI servers include the query in ``raw_path``; Uvicorn instead puts
+    it in ``query_string``. If both are empty, ASGI cannot distinguish an
+    absent query from a trailing '?' and the delimiter is therefore omitted.
+    """
+    raw_path = scope.get("raw_path")
+    if raw_path is not None and b"?" in raw_path:
+        return raw_path.split(b"?", 1)[1], True
+    query = scope.get("query_string", b"")
+    return query, bool(query)
+
+
+def _quote_target_bytes(value: bytes) -> bytes:
+    """Quote bytes outside HTTP/1.1's visible ASCII target range."""
+    return b"".join(
+        bytes((byte,)) if 33 <= byte <= 126 else f"%{byte:02X}".encode("ascii")
+        for byte in value
     )
-    message = BytesParser(policy=default).parsebytes(header + body)
-    if not message.is_multipart():
-        return fields, False, ""
-
-    for part in message.iter_parts():
-        if part.get_content_disposition() != "form-data":
-            continue
-        field_name = part.get_param("name", header="content-disposition")
-        if not field_name:
-            continue
-        payload = part.get_payload(decode=True) or b""
-        if field_name == "attachment":
-            part_filename = part.get_filename() or ""
-            value = payload.decode(
-                part.get_content_charset() or "utf-8", errors="replace"
-            )
-            if part_filename:
-                # Go's multipart FileName applies filepath.Base on Linux.
-                filename = part_filename.rstrip("/").rsplit("/", 1)[-1] or "/"
-                attachment_filenames.append(filename)
-            else:
-                # Go stores an empty multipart filename as a form value.
-                attachment_values.append(value)
-            continue
-        if field_name in {"name", "external_url"}:
-            form_values[field_name].append(
-                payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-            )
-
-    # FormFile succeeds only for the first actual file part named attachment.
-    has_attachment = bool(attachment_filenames)
-    filename = attachment_filenames[0] if has_attachment else ""
-    # Form values exclude file parts. Query values are merged by the caller
-    # before these multipart values so they retain their usual precedence.
-    for field_name, values in form_values.items():
-        if values:
-            fields[field_name] = values[0]
-    for value in attachment_values:
-        fields.setdefault("attachment", value)
-    return fields, has_attachment, filename
 
 
-def _asset_metadata(
-    body: bytes, content_type: str, query: QueryParams
-) -> tuple[dict[str, str], bool, str, str]:
-    """Return form values and upload kind without consuming the request stream."""
-    fields = {
-        key: query.getlist(key)[0]
-        for key in ("name", "external_url", "attachment")
-        if key in query
-    }
-    media_type = content_type.split(";", 1)[0].strip().lower()
-    if media_type == "multipart/form-data":
-        multipart_fields, has_attachment, filename = _multipart_asset_metadata(
-            body, content_type
-        )
-        # Go's FormValue gives URL query values precedence over multipart
-        # form values. File parts are not form values and cannot override
-        # a query parameter named "attachment".
-        for key, value in multipart_fields.items():
-            fields.setdefault(key, value)
-        return fields, has_attachment, filename, media_type
-    if media_type == "application/x-www-form-urlencoded":
-        try:
-            parsed = parse_qs(body.decode("utf-8"), keep_blank_values=True)
-        except UnicodeDecodeError:
-            parsed = {}
-        for field_name in ("name", "external_url", "attachment"):
-            values = parsed.get(field_name)
-            if values:
-                # URL-encoded body values take precedence over query values.
-                fields[field_name] = values[0]
+def _quote_target_path_bytes(value: bytes) -> bytes:
+    """Quote path bytes while retaining existing escapes and printable ASCII.
 
-    # Go server requests have a non-nil Body even when it is empty. Forgejo
-    # therefore treats every non-multipart body, including URL-encoded forms,
-    # as a raw attachment unless parsing above found an external-URL conflict.
-    return fields, True, "", media_type
+    A literal '#' in a path must be escaped: Go's URL parser otherwise treats
+    it as a fragment. Literal '#' in the query is retained by the separate
+    query quoting helper and by HTTPX's raw-target extension.
+    """
+    return b"".join(
+        bytes((byte,))
+        if 33 <= byte <= 126 and byte != ord("#") and byte != ord("?")
+        else f"%{byte:02X}".encode("ascii")
+        for byte in value
+    )
 
 
-def _validate_asset_upload(
-    fields: dict[str, str], has_attachment: bool, filename: str, media_type: str
-) -> None:
-    """Validate only the rules that need metadata; forward everything else."""
-    if not has_attachment and not fields.get("external_url"):
-        raise GiteaError(
-            "One of 'attachment' or 'external_url' is required",
-            status_code=400,
-        )
-    if has_attachment and fields.get("external_url"):
-        raise GiteaError(
-            "'attachment' and 'external_url' are mutually exclusive",
-            status_code=400,
-        )
-    # Multipart uploads may use the filename on the attachment part as a
-    # fallback. Other uploads need an explicit ``name`` form/query value.
-    if (
-        has_attachment
-        and not fields.get("name")
-        and not (media_type == "multipart/form-data" and filename)
-    ):
-        raise GiteaError(
-            "Missing 'name' parameter for raw asset upload",
-            status_code=400,
-        )
+def _visible_query(query: bytes, present: bool) -> str:
+    if not present:
+        return ""
+    # HTTPX must not interpret a raw '#' as a fragment. The raw-target
+    # extension below still contains the original literal '#'.
+    visible = quote_from_bytes(query, safe=_URL_QUERY_SAFE.replace("#", ""))
+    return "?" + visible
+
+
+def _validate_target(target: bytes) -> None:
+    if not target.startswith(b"/") or any(byte < 33 or byte > 126 for byte in target):
+        raise HTTPException(status_code=400, detail="Invalid upstream request target")
+
+
+def _release_path_parts(path: bytes) -> tuple[bytes, bytes, bytes] | None:
+    """Split a companion release path into raw owner, repo and route tail."""
+    marker = b"/gitea/releases/"
+    if not path.startswith(marker):
+        return None
+    segments = path[len(marker) :].split(b"/")
+    if len(segments) < 2 or not segments[0] or not segments[1]:
+        return None
+    tail = b"/" + b"/".join(segments[2:]) if len(segments) > 2 else b""
+    return segments[0], segments[1], tail
+
+
+def _raw_release_tag(request: Request) -> bytes | None:
+    """Return one escaped tag segment from the matched companion route."""
+    parts = _release_path_parts(_raw_path(request.scope))
+    if parts is None:
+        return None
+    _, _, tail = parts
+    if not tail.startswith(b"/tags/"):
+        return None
+    tag = tail[len(b"/tags/") :]
+    # Chi's ordinary {tag} parameter spans one escaped path segment. A literal
+    # slash is tag text only when Starlette's {tag:path} route matched it; it
+    # is not a valid Forgejo single-segment tag and must not silently select a
+    # later '/tags/' marker.
+    if not tag or b"/" in tag:
+        return None
+    return tag
+
+
+def _release_request_url(
+    owner: str,
+    repo: str,
+    suffix: str,
+    request: Request,
+    *,
+    by_tag: bool = False,
+) -> tuple[str, bytes]:
+    """Build a visible HTTPX URL and an exact Forgejo request target.
+
+    ``suffix`` is canonical for fixed and numeric routes. For by-tag routes,
+    the escaped tag is taken from ``raw_path`` so %2F, %252F and escape case
+    remain distinct. Numeric IDs use their validated integer representation.
+    """
+    base = f"{_releases_url(owner, repo)}{suffix}"
+    query, query_present = _raw_query(request.scope)
+    query = _quote_target_bytes(query)
+    visible_query = _visible_query(query, query_present)
+
+    if by_tag:
+        tag = _raw_release_tag(request)
+        if tag is None:
+            raise HTTPException(status_code=404, detail="Release tag not found")
+        # ``quote_from_bytes`` returns ``str``. Keep existing percent escapes
+        # intact, but escape a literal '?' so HTTPX cannot treat it as a query
+        # delimiter in the visible fallback URL.
+        visible_tag = quote_from_bytes(tag, safe=_URL_PATH_SAFE.replace("?", ""))
+        visible_url = f"{_releases_url(owner, repo)}/tags/{visible_tag}"
+        route_tail = b"/tags/" + tag
+    else:
+        visible_url = base
+        route_tail = suffix.encode("ascii")
+
+    parts = _release_path_parts(_raw_path(request.scope))
+    if parts is None:
+        # This is only a fallback for a nonstandard ASGI scope. Keep a valid
+        # target rather than passing None to httpcore's target extension.
+        visible_url += visible_query
+        fallback_path = httpx.URL(visible_url).raw_path.split(b"?", 1)[0]
+        target = fallback_path + (b"?" + query if query_present else b"")
+        _validate_target(target)
+        return visible_url, target
+
+    raw_owner, raw_repo, _ = parts
+    api_path = httpx.URL(settings.gitea_api_url).raw_path.split(b"?", 1)[0]
+    api_path = api_path.rstrip(b"/")
+    target_path = (
+        api_path + b"/repos/" + raw_owner + b"/" + raw_repo + b"/releases" + route_tail
+    )
+    target_path = _quote_target_path_bytes(target_path)
+    target = target_path + (b"?" + query if query_present else b"")
+    _validate_target(target)
+    return visible_url + visible_query, target
+
+
+def _request_headers(request: Request) -> dict[str, str]:
+    """Forward content negotiation while retaining Forgejo authentication."""
+    headers = {"Authorization": settings.gitea_headers["Authorization"]}
+    if "accept" in request.headers:
+        # An explicitly empty Accept value is also forwarded to Forgejo.
+        headers["Accept"] = request.headers["accept"]
+    return headers
+
+
+async def _release_response(
+    method: str,
+    owner: str,
+    repo: str,
+    suffix: str,
+    request: Request,
+    *,
+    by_tag: bool = False,
+    headers: dict[str, str] | None = None,
+    **kwargs,
+) -> Response:
+    """Proxy one release operation with its raw path and query intact."""
+    upstream_url, target = _release_request_url(
+        owner, repo, suffix, request, by_tag=by_tag
+    )
+    request_headers = _request_headers(request)
+    if headers:
+        request_headers.update(headers)
+    return await _gitea_response(
+        method,
+        upstream_url,
+        headers=request_headers,
+        target=target,
+        **kwargs,
+    )
+
+
+_RELEASE_LIST_OPENAPI = {
+    "parameters": [
+        {
+            "name": "draft",
+            "in": "query",
+            "required": False,
+            "description": "Filter draft state; Forgejo parses optional booleans",
+            "schema": {"type": "boolean"},
+        },
+        {
+            "name": "pre-release",
+            "in": "query",
+            "required": False,
+            "description": "Filter pre-release state",
+            "schema": {"type": "boolean"},
+        },
+        {
+            "name": "q",
+            "in": "query",
+            "required": False,
+            "description": "Release title/tag search",
+            "schema": {"type": "string"},
+        },
+        {
+            "name": "page",
+            "in": "query",
+            "required": False,
+            "description": "Page number; invalid values use Forgejo defaults",
+            "schema": {"type": "integer", "default": 1, "minimum": 1},
+        },
+        {
+            "name": "limit",
+            "in": "query",
+            "required": False,
+            "description": "Items per page; values above 50 are capped by Forgejo",
+            "schema": {"type": "integer", "default": 30, "minimum": 1, "maximum": 50},
+        },
+    ]
+}
 
 
 _ASSET_UPLOAD_OPENAPI = {
+    "parameters": [
+        {
+            "name": "name",
+            "in": "query",
+            "required": False,
+            "description": "Filename override, required for raw binary uploads",
+            "schema": {"type": "string"},
+        },
+        {
+            "name": "external_url",
+            "in": "query",
+            "required": False,
+            "description": "External asset URL for a raw request",
+            "schema": {"type": "string", "format": "uri"},
+        },
+    ],
     "requestBody": {
         "required": True,
         "content": {
@@ -1814,7 +1996,7 @@ _ASSET_UPLOAD_OPENAPI = {
                 }
             },
         },
-    }
+    },
 }
 
 
@@ -1822,27 +2004,11 @@ _ASSET_UPLOAD_OPENAPI = {
     "/releases/{owner}/{repo}",
     summary="List repository releases",
     operation_id="GiteaListReleases",
+    openapi_extra=_RELEASE_LIST_OPENAPI,
 )
-async def list_releases(
-    owner: str,
-    repo: str,
-    draft: bool | None = Query(default=None, description="Filter draft state"),
-    pre_release: bool | None = Query(
-        default=None, alias="pre-release", description="Filter pre-release state"
-    ),
-    q: str | None = Query(default=None, description="Release title/tag search"),
-    page: int = Query(default=1, ge=1, description="Page number"),
-    limit: int = Query(default=30, ge=1, le=50, description="Items per page"),
-) -> Response:
-    """List releases, optionally filtering drafts, pre-releases, and text."""
-    params: dict[str, str | int | bool] = {"page": page, "limit": limit}
-    if draft is not None:
-        params["draft"] = draft
-    if pre_release is not None:
-        params["pre-release"] = pre_release
-    if q is not None:
-        params["q"] = q
-    return await _gitea_response("GET", _releases_url(owner, repo), params=params)
+async def list_releases(owner: str, repo: str, request: Request) -> Response:
+    """List releases using Forgejo's native filters and pagination rules."""
+    return await _release_response("GET", owner, repo, "", request)
 
 
 @router.post(
@@ -1850,10 +2016,12 @@ async def list_releases(
     summary="Create a repository release",
     operation_id="GiteaCreateRelease",
 )
-async def create_release(owner: str, repo: str, release: ReleaseCreate) -> Response:
-    """Create a release from a Git tag and optional release metadata."""
-    return await _gitea_response(
-        "POST", _releases_url(owner, repo), json=release.model_dump()
+async def create_release(
+    owner: str, repo: str, release: ReleaseCreate, request: Request
+) -> Response:
+    """Create a release from a tag and optional release metadata."""
+    return await _release_response(
+        "POST", owner, repo, "", request, json=release.model_dump()
     )
 
 
@@ -1863,33 +2031,34 @@ async def create_release(owner: str, repo: str, release: ReleaseCreate) -> Respo
     summary="Get the latest repository release",
     operation_id="GiteaGetLatestRelease",
 )
-async def get_latest_release(owner: str, repo: str) -> Response:
+async def get_latest_release(owner: str, repo: str, request: Request) -> Response:
     """Get the newest non-draft, non-prerelease release."""
-    return await _gitea_response("GET", f"{_releases_url(owner, repo)}/latest")
+    return await _release_response("GET", owner, repo, "/latest", request)
 
 
 @router.get(
-    "/releases/{owner}/{repo}/tags/{tag}",
+    "/releases/{owner}/{repo}/tags/{tag:path}",
     summary="Get a release by tag",
     operation_id="GiteaGetReleaseByTag",
 )
-async def get_release_by_tag(owner: str, repo: str, tag: str) -> Response:
-    """Get a release by its Git tag."""
-    return await _gitea_response(
-        "GET", f"{_releases_url(owner, repo)}/tags/{quote(tag, safe='')}"
-    )
+async def get_release_by_tag(
+    owner: str, repo: str, tag: str, request: Request
+) -> Response:
+    """Get a release by its Git tag, including escaped slash characters."""
+    # The path parameter documents the route; raw_path preserves its escapes.
+    return await _release_response("GET", owner, repo, "", request, by_tag=True)
 
 
 @router.delete(
-    "/releases/{owner}/{repo}/tags/{tag}",
+    "/releases/{owner}/{repo}/tags/{tag:path}",
     summary="Delete a release by tag",
     operation_id="GiteaDeleteReleaseByTag",
 )
-async def delete_release_by_tag(owner: str, repo: str, tag: str) -> Response:
+async def delete_release_by_tag(
+    owner: str, repo: str, tag: str, request: Request
+) -> Response:
     """Delete a release and its tag by tag name."""
-    return await _gitea_response(
-        "DELETE", f"{_releases_url(owner, repo)}/tags/{quote(tag, safe='')}"
-    )
+    return await _release_response("DELETE", owner, repo, "", request, by_tag=True)
 
 
 @router.get(
@@ -1897,9 +2066,11 @@ async def delete_release_by_tag(owner: str, repo: str, tag: str) -> Response:
     summary="Get a release",
     operation_id="GiteaGetRelease",
 )
-async def get_release(owner: str, repo: str, release_id: int) -> Response:
+async def get_release(
+    owner: str, repo: str, release_id: int, request: Request
+) -> Response:
     """Get release details by numeric release ID."""
-    return await _gitea_response("GET", f"{_releases_url(owner, repo)}/{release_id}")
+    return await _release_response("GET", owner, repo, f"/{release_id}", request)
 
 
 @router.patch(
@@ -1912,11 +2083,12 @@ async def update_release(
     repo: str,
     release_id: int,
     update: ReleaseUpdate,
+    request: Request,
 ) -> Response:
     """Update only the release fields explicitly supplied by the caller."""
     payload = update.model_dump(exclude_unset=True, exclude_none=True)
-    return await _gitea_response(
-        "PATCH", f"{_releases_url(owner, repo)}/{release_id}", json=payload
+    return await _release_response(
+        "PATCH", owner, repo, f"/{release_id}", request, json=payload
     )
 
 
@@ -1925,9 +2097,11 @@ async def update_release(
     summary="Delete a release",
     operation_id="GiteaDeleteRelease",
 )
-async def delete_release(owner: str, repo: str, release_id: int) -> Response:
+async def delete_release(
+    owner: str, repo: str, release_id: int, request: Request
+) -> Response:
     """Delete a release by numeric release ID."""
-    return await _gitea_response("DELETE", f"{_releases_url(owner, repo)}/{release_id}")
+    return await _release_response("DELETE", owner, repo, f"/{release_id}", request)
 
 
 @router.get(
@@ -1935,11 +2109,11 @@ async def delete_release(owner: str, repo: str, release_id: int) -> Response:
     summary="List release assets",
     operation_id="GiteaListReleaseAssets",
 )
-async def list_release_assets(owner: str, repo: str, release_id: int) -> Response:
+async def list_release_assets(
+    owner: str, repo: str, release_id: int, request: Request
+) -> Response:
     """List all files and external links attached to a release."""
-    return await _gitea_response(
-        "GET", f"{_releases_url(owner, repo)}/{release_id}/assets"
-    )
+    return await _release_response("GET", owner, repo, f"/{release_id}/assets", request)
 
 
 @router.get(
@@ -1948,12 +2122,11 @@ async def list_release_assets(owner: str, repo: str, release_id: int) -> Respons
     operation_id="GiteaGetReleaseAsset",
 )
 async def get_release_asset(
-    owner: str, repo: str, release_id: int, asset_id: int
+    owner: str, repo: str, release_id: int, asset_id: int, request: Request
 ) -> Response:
-    """Get one release asset's metadata."""
-    return await _gitea_response(
-        "GET",
-        f"{_releases_url(owner, repo)}/{release_id}/assets/{asset_id}",
+    """Get one file or external link attached to a release."""
+    return await _release_response(
+        "GET", owner, repo, f"/{release_id}/assets/{asset_id}", request
     )
 
 
@@ -1964,37 +2137,29 @@ async def get_release_asset(
     openapi_extra=_ASSET_UPLOAD_OPENAPI,
 )
 async def create_release_asset(
-    owner: str,
-    repo: str,
-    release_id: int,
-    request: Request,
-    name: str | None = Query(
-        default=None, description="Filename override, required for raw binary uploads"
-    ),
-    external_url: str | None = Query(
-        default=None, description="External asset URL for a raw request"
-    ),
+    owner: str, repo: str, release_id: int, request: Request
 ) -> Response:
-    """Upload an asset while preserving Forgejo's multipart/raw-body contract.
+    """Forward an upload without parsing or reconstructing its body.
 
-    Multipart requests use an ``attachment`` file part and optional ``name``
-    and ``external_url`` fields. Raw ``application/octet-stream`` requests use
-    the request body as the file and the ``name`` query parameter as its
-    filename. ``external_url`` may instead be supplied as a form/query value.
-    The original body and content type are sent upstream unchanged.
+    Forgejo owns multipart parsing, form/query precedence, filename fallback,
+    external URL handling, and validation. The original bytes, content type,
+    and raw query string are sent upstream unchanged.
     """
     body = await request.body()
-    content_type = request.headers.get("content-type", "")
-    fields, has_attachment, filename, media_type = _asset_metadata(
-        body, content_type, request.query_params
+    content_type = request.headers.get("content-type")
+    headers = {}
+    if content_type is not None:
+        # An explicitly empty Content-Type is significant and must remain so.
+        headers["Content-Type"] = content_type
+    return await _release_response(
+        "POST",
+        owner,
+        repo,
+        f"/{release_id}/assets",
+        request,
+        headers=headers,
+        content=body,
     )
-    _validate_asset_upload(fields, has_attachment, filename, media_type)
-
-    headers = {"Content-Type": content_type} if content_type else {}
-    upstream_url = f"{_releases_url(owner, repo)}/{release_id}/assets"
-    if request.url.query:
-        upstream_url += f"?{request.url.query}"
-    return await _gitea_response("POST", upstream_url, content=body, headers=headers)
 
 
 @router.patch(
@@ -2008,12 +2173,16 @@ async def update_release_asset(
     release_id: int,
     asset_id: int,
     update: AssetUpdate,
+    request: Request,
 ) -> Response:
     """Rename an asset or update an external asset's download URL."""
     payload = update.model_dump(exclude_unset=True, exclude_none=True)
-    return await _gitea_response(
+    return await _release_response(
         "PATCH",
-        f"{_releases_url(owner, repo)}/{release_id}/assets/{asset_id}",
+        owner,
+        repo,
+        f"/{release_id}/assets/{asset_id}",
+        request,
         json=payload,
     )
 
@@ -2024,10 +2193,9 @@ async def update_release_asset(
     operation_id="GiteaDeleteReleaseAsset",
 )
 async def delete_release_asset(
-    owner: str, repo: str, release_id: int, asset_id: int
+    owner: str, repo: str, release_id: int, asset_id: int, request: Request
 ) -> Response:
     """Delete one asset from a release."""
-    return await _gitea_response(
-        "DELETE",
-        f"{_releases_url(owner, repo)}/{release_id}/assets/{asset_id}",
+    return await _release_response(
+        "DELETE", owner, repo, f"/{release_id}/assets/{asset_id}", request
     )

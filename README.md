@@ -166,7 +166,7 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 
 # Run the server
-uvicorn app.main:app --host 0.0.0.0 --port 8090 --reload
+uvicorn app.main:app --host 0.0.0.0 --port 8090 --reload --http h11
 ```
 
 ## Open-WebUI Integration
